@@ -1,28 +1,4 @@
-"""
-Tree-ensemble Regression (RandomForest, XGBoost, CatBoost) for 20-day-ahead beef price
-- Target: 20-day price change (y - current price), converted back to price level
-- Leakage control: last HORIZON training rows excluded (their targets fall in the test period);
-  test features forward-filled from test data only
-- Time-series validation (forward chaining with gap, no shuffling)
-- Tree models are invariant to monotonic scaling, so they are reported once as
-  [unscaled] (raw) and the same result is shown under both regimes for comparison
-  with the Lasso and rank-based analyses
-- Reported per model (same format as the other analyses): directional accuracy with
-  moving-block bootstrap 95% CI, non-overlapping directional accuracy (every HORIZON-th day)
-  with exact 95% CI, n, MAE
-- Paired block-bootstrap comparison of each model against the best model
-- All numbers use 3 significant digits
-- Outputs:
-    results_all.csv        : combined table (3 models x 2 regime labels, 6 rows)
-    results_scaled.csv     : scaled-regime rows (3 rows)
-    results_raw.csv        : raw-regime rows (3 rows)
-    model_comparison.csv   : paired comparisons (within each regime label)
-    cv_summary.csv         : time-series CV diagnostics
-    test_summary.csv       : full test diagnostics (R2, RMSE, bias, etc.)
-    feature_importances.csv
-    test_predictions.csv, test_plot.png
-"""
-
+import sys
 import warnings
 import numpy as np
 import pandas as pd
@@ -55,14 +31,19 @@ RNG_SEED = 42
 
 DROP_FEATURES = ["Year"]
 
-# Trees are invariant to monotonic scaling: a single unscaled pipeline, reported under both labels
+# Trees are invariant to monotonic scaling: one unscaled fit, reported under both labels
 VARIANTS = {"scaled": False, "raw": False}
+
+SUMMARY_COLS = [
+    "Method", "Directional accuracy", "95% CI (block bootstrap)",
+    "Directional acc (non-overlap)", "95% CI (non-overlap, exact)", "n non-overlap", "MAE",
+]
 
 # ----------------------------------------------------
 # 1. Helpers (3 significant digits)
 # ----------------------------------------------------
 def fmt3(v):
-    """3 significant digits, trailing zeros kept (e.g. 0.680, 40.5, 647000)."""
+    """3 significant digits, trailing zeros kept."""
     if v is None or (isinstance(v, float) and np.isnan(v)):
         return "nan"
     v = float(v)
@@ -76,7 +57,7 @@ def fmt3(v):
 
 
 def wilson_ci(k, n, z=1.96):
-    """95% Wilson score interval for a proportion k/n (used in diagnostics)."""
+    """95% Wilson score interval (diagnostics only)."""
     if n == 0:
         return np.nan, np.nan
     p = k / n
@@ -105,6 +86,8 @@ def paired_block_bootstrap_diff(hits_a, hits_b, block_len=HORIZON, n_boot=N_BOOT
     """Block bootstrap of the difference in directional accuracy (A - B)."""
     d = np.asarray(hits_a, float) - np.asarray(hits_b, float)
     n = len(d)
+    if np.all(d == 0):
+        return 0.0, 0.0, 0.0, 1.0
     rng = np.random.default_rng(seed)
     n_blocks = int(np.ceil(n / block_len))
     starts_max = n - block_len
@@ -152,7 +135,7 @@ X_test_raw = X_test_raw[X_full.columns]
 X = X_full.iloc[:-HORIZON].ffill()
 y_level = y_level_full[:-HORIZON]
 
-# Leakage fix 2: test features forward-filled from test data only (one bridge value)
+# Leakage fix 2: test features forward-filled from test data only (one bridge value from train)
 bridge = X.iloc[[-1]]
 X_test = pd.concat([bridge, X_test_raw], ignore_index=True).ffill().iloc[1:].reset_index(drop=True)
 
@@ -163,6 +146,18 @@ y_test_change = y_test_level - price_now_test
 
 print(f"Train y range: {y_level.min():.3g} - {y_level.max():.3g}")
 print(f"Test  y range: {y_test_level.min():.3g} - {y_test_level.max():.3g}")
+
+# Baselines on the test period
+up_share = float(np.mean(y_test_change > 0))
+const_dir = "up" if up_share >= 0.5 else "down"
+const_sign = 1 if const_dir == "up" else -1
+const_hits = (np.sign(y_test_change) == const_sign).astype(int)
+const_pred_change = np.full_like(y_test_change, np.abs(y_test_change).mean() * const_sign)
+const_pred_level = price_now_test + const_pred_change
+pers_pred_level = price_now_test.copy()
+pers_hits = np.zeros(len(y_test_change), dtype=int)   # zero change has no direction
+print(f"Test days with price rise: {fmt3(up_share)} | constant-direction ({const_dir}) accuracy: "
+      f"{fmt3(const_hits.mean())}")
 
 # ----------------------------------------------------
 # 4. Models (trees need no scaling; only imputation)
@@ -186,17 +181,16 @@ TREE_BUILDERS = {
         l2_leaf_reg=5.0, random_seed=SEED, verbose=0),
 }
 
-# Same fitted model under each regime label (trees are scale-invariant)
 models = {}
 for variant in VARIANTS:
     for family, build in TREE_BUILDERS.items():
         models[f"{family} [{variant}]"] = make_pipe(build())
 
-for name, m in models.items():
+for name in models:
     print(f"{name:24s} StandardScaler applied: False (trees are scale-invariant)")
 
 # ----------------------------------------------------
-# 5. Time-series cross-validation (forward chaining with gap) - diagnostics
+# 5. Time-series cross-validation (forward chaining with gap)
 #    Computed once per family (identical across regime labels)
 # ----------------------------------------------------
 tscv = TimeSeriesSplit(n_splits=N_SPLITS, gap=GAP)
@@ -207,8 +201,12 @@ for family, build in TREE_BUILDERS.items():
     model = make_pipe(build())
     r2_level, r2_change, r2_base = [], [], []
     for fold, (tr, va) in enumerate(tscv.split(X), 1):
-        model.fit(X.iloc[tr], y_change[tr])
-        pred_change = model.predict(X.iloc[va])
+        try:
+            model.fit(X.iloc[tr], y_change[tr])
+            pred_change = model.predict(X.iloc[va])
+        except Exception as e:
+            print(f"{family} Fold {fold}: fit failed ({e})")
+            continue
         pred_level = price_now[va] + pred_change
         r2_l = r2_score(y_level[va], pred_level)
         r2_c = r2_score(y_change[va], pred_change)
@@ -216,31 +214,78 @@ for family, build in TREE_BUILDERS.items():
         r2_level.append(r2_l); r2_change.append(r2_c); r2_base.append(r2_b)
         print(f"{family} Fold {fold}: R2(level)={r2_l:.3g} | R2(change)={r2_c:.3g} | "
               f"Baseline R2(level)={r2_b:.3g}")
-    print(f"{family} MEAN: R2(level)={np.mean(r2_level):.3g}, R2(change)={np.mean(r2_change):.3g}, "
-          f"Baseline={np.mean(r2_base):.3g}\n")
-    cv_rows.append({
-        "model": family,
-        "CV R2 level": np.mean(r2_level),
-        "CV R2 change": np.mean(r2_change),
-        "CV R2 change std": np.std(r2_change),
-        "Baseline R2 level": np.mean(r2_base),
-    })
+    if r2_level:
+        print(f"{family} MEAN: R2(level)={np.mean(r2_level):.3g}, R2(change)={np.mean(r2_change):.3g}, "
+              f"Baseline={np.mean(r2_base):.3g}\n")
+        cv_rows.append({
+            "model": family,
+            "CV R2 level": np.mean(r2_level),
+            "CV R2 change": np.mean(r2_change),
+            "CV R2 change std": np.std(r2_change),
+            "Baseline R2 level": np.mean(r2_base),
+        })
 
 pd.DataFrame(cv_rows).to_csv("cv_summary.csv", index=False)
 
 # ----------------------------------------------------
-# 6. Final fit and independent test evaluation (same format for every model)
+# 6. Final fit and independent test evaluation
 # ----------------------------------------------------
 print("===== Independent Test Evaluation (test_rev.csv) =====")
-baseline_r2 = r2_score(y_test_level, price_now_test)
-baseline_mae = mean_absolute_error(y_test_level, price_now_test)
-print(f"Persistence baseline: R2={baseline_r2:.3g}, MAE={baseline_mae:.3g}")
 
-results = {}
-hits_store = {}
-test_rows = []
-rows = []
+results, hits_store = {}, {}
+test_rows, rows, offset_rows = [], [], []
 
+def record(name, pred_level, hits, pred_change, variant):
+    r2_l = r2_score(y_test_level, pred_level)
+    r2_c = r2_score(y_test_change, pred_change)
+    rmse = np.sqrt(mean_squared_error(y_test_level, pred_level))
+    mae = mean_absolute_error(y_test_level, pred_level)
+    bias = np.mean(y_test_level - pred_level)
+    dir_acc = hits.mean()
+    ci_lo, ci_hi = block_bootstrap_ci(hits)
+    hits_no = hits[::HORIZON]
+    k_no, n_no = int(hits_no.sum()), len(hits_no)
+    dir_no = k_no / n_no
+    ci_no = binomtest(k_no, n_no).proportion_ci(confidence_level=0.95, method="exact")
+    per_off = [hits[o::HORIZON].mean() for o in range(HORIZON)]
+    offset_rows.append({"model": name,
+                        **{f"offset_{o}": fmt3(per_off[o]) for o in range(HORIZON)},
+                        "offset_mean": fmt3(np.mean(per_off)),
+                        "offset_min": fmt3(np.min(per_off)),
+                        "offset_max": fmt3(np.max(per_off))})
+    w_lo, w_hi = wilson_ci(int(hits.sum()), len(hits))
+    test_rows.append({
+        "model": name, "variant": variant, "R2 level": r2_l, "R2 change": r2_c,
+        "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
+        "Wilson lo (diagnostic)": w_lo, "Wilson hi (diagnostic)": w_hi,
+        "n non-overlap": n_no,
+    })
+    rows.append({
+        "Method": name.split(" [")[0],
+        "Variant": variant,
+        "Directional accuracy": fmt3(dir_acc),
+        "95% CI (block bootstrap)": f"[{fmt3(ci_lo)}, {fmt3(ci_hi)}]",
+        "Directional acc (non-overlap)": fmt3(dir_no),
+        "95% CI (non-overlap, exact)": f"[{fmt3(ci_no.low)}, {fmt3(ci_no.high)}]",
+        "n non-overlap": n_no,
+        "MAE": fmt3(mae),
+    })
+    return dict(r2_l=r2_l, r2_c=r2_c, rmse=rmse, mae=mae, bias=bias, dir_acc=dir_acc,
+                ci=(ci_lo, ci_hi), dir_no=dir_no, ci_no=ci_no, n_no=n_no)
+
+# Baselines (recorded once, variant "baseline")
+pers_st = record("Persistence (zero change)", pers_pred_level, pers_hits,
+                 np.zeros_like(y_test_change), "baseline")
+const_st = record(f"Constant-direction ({const_dir})", const_pred_level, const_hits,
+                  const_pred_change, "baseline")
+results["Persistence (zero change)"] = pers_pred_level
+results[f"Constant-direction ({const_dir})"] = const_pred_level
+hits_store["Persistence (zero change)"] = pers_hits
+hits_store[f"Constant-direction ({const_dir})"] = const_hits
+print(f"Persistence baseline: R2={pers_st['r2_l']:.3g}, MAE={pers_st['mae']:.3g}, "
+      f"Bias={pers_st['bias']:.3g}")
+
+# Tree models
 for name, model in models.items():
     model.fit(X, y_change)
     pred_change = model.predict(X_test)
@@ -250,58 +295,60 @@ for name, model in models.items():
     hits = (np.sign(pred_change) == np.sign(y_test_change)).astype(int)
     hits_store[name] = hits
 
-    r2_l = r2_score(y_test_level, pred_level)
-    r2_c = r2_score(y_test_change, pred_change)
-    rmse = np.sqrt(mean_squared_error(y_test_level, pred_level))
-    mae = mean_absolute_error(y_test_level, pred_level)
-    bias = np.mean(y_test_level - pred_level)
-
-    dir_acc = hits.mean()
-    ci_lo, ci_hi = block_bootstrap_ci(hits)
-
-    hits_no = hits[::HORIZON]
-    k_no, n_no = int(hits_no.sum()), len(hits_no)
-    dir_no = k_no / n_no
-    ci_no = binomtest(k_no, n_no).proportion_ci(confidence_level=0.95, method="exact")
-
-    test_rows.append({
-        "model": name, "R2 level": r2_l, "R2 change": r2_c,
-        "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
-    })
-    rows.append({
-        "Method": name.split(" [")[0],
-        "Variant": name.split("[")[1].rstrip("]"),
-        "Directional accuracy": fmt3(dir_acc),
-        "95% CI (block bootstrap)": f"[{fmt3(ci_lo)}, {fmt3(ci_hi)}]",
-        "Directional acc (non-overlap)": fmt3(dir_no),
-        "95% CI (non-overlap, exact)": f"[{fmt3(ci_no.low)}, {fmt3(ci_no.high)}]",
-        "n non-overlap": n_no,
-        "MAE": fmt3(mae),
-    })
+    variant = name.split("[")[1].rstrip("]")
+    st = record(name, pred_level, hits, pred_change, variant)
 
     print(f"\n{name}")
-    print(f"  R2 (level):          {r2_l:.3g}")
-    print(f"  R2 (20d change):     {r2_c:.3g}")
-    print(f"  RMSE / MAE (level):  {rmse:.3g} / {mae:.3g}")
-    print(f"  Bias (mean resid):   {bias:.3g}")
-    print(f"  Directional acc.:    {dir_acc:.3g}  95% CI [{ci_lo:.3g}, {ci_hi:.3g}]")
+    print(f"  R2 (level):          {st['r2_l']:.3g}")
+    print(f"  R2 (20d change):     {st['r2_c']:.3g}")
+    print(f"  RMSE / MAE (level):  {st['rmse']:.3g} / {st['mae']:.3g}")
+    print(f"  Bias (mean resid):   {st['bias']:.3g}")
+    print(f"  Directional acc.:    {st['dir_acc']:.3g}  95% CI [{st['ci'][0]:.3g}, {st['ci'][1]:.3g}]")
+    print(f"  Non-overlap (offset 0): {st['dir_no']:.3g}  95% CI [{st['ci_no'].low:.3g}, "
+          f"{st['ci_no'].high:.3g}]  n={st['n_no']}")
 
 pd.DataFrame(test_rows).to_csv("test_summary.csv", index=False)
+pd.DataFrame(offset_rows).to_csv("nonoverlap_offsets.csv", index=False)
 
+# ----------------------------------------------------
+# 6b. Duplicate-prediction check
+# ----------------------------------------------------
+print("\n===== Duplicate hit-vector check =====")
+names_all = list(hits_store)
+dup_found = False
+for i in range(len(names_all)):
+    for j in range(i + 1, len(names_all)):
+        a, b = names_all[i], names_all[j]
+        if np.array_equal(hits_store[a], hits_store[b]):
+            dup_found = True
+            print(f"IDENTICAL hits: {a} == {b}")
+        elif np.array_equal(results[a], results[b]):
+            dup_found = True
+            print(f"IDENTICAL predictions: {a} == {b}")
+if not dup_found:
+    print("No identical hit vectors or predictions across models.")
+print("Note: the [scaled] and [raw] rows of each tree family are expected to be identical, "
+      "because trees are invariant to scaling.")
+
+# ----------------------------------------------------
+# 7. Summary tables
+# ----------------------------------------------------
 summary = pd.DataFrame(rows)
 summary.to_csv("results_all.csv", index=False)
-print("\nSaved results_all.csv (6 rows)")
+print("\nSaved results_all.csv")
 
 for tag in VARIANTS:
-    tab = summary[summary["Variant"] == tag].drop(columns="Variant")
+    tab = summary[summary["Variant"] == tag][SUMMARY_COLS]
     tab.to_csv(f"results_{tag}.csv", index=False)
-    print("\n" + "=" * 90)
-    print(f"RESULTS [{tag.upper()}] (independent test)")
-    print("=" * 90)
+    print("\n" + "=" * 110)
+    print(f"RESULTS [{tag.upper()}] (independent test, 3 significant digits)")
+    print("=" * 110)
     print(tab.to_string(index=False))
 
 # ----------------------------------------------------
-# 7. Paired block-bootstrap comparison vs. best model WITHIN each regime label
+# 8. Paired block-bootstrap comparisons
+#    (a) within each regime label vs. best model
+#    (b) best model vs. persistence and constant-direction baselines
 # ----------------------------------------------------
 comp_rows = []
 for tag in VARIANTS:
@@ -312,24 +359,29 @@ for tag in VARIANTS:
             continue
         diff, lo, hi, p = paired_block_bootstrap_diff(hits_store[best_name], hits_store[name])
         comp_rows.append({
-            "Variant": tag,
-            "Best model": best_name.split(" [")[0],
+            "Variant": tag, "Best model": best_name.split(" [")[0],
             "Compared model": name.split(" [")[0],
-            "Difference (best - model)": fmt3(diff),
-            "95% CI low": fmt3(lo),
-            "95% CI high": fmt3(hi),
-            "p-value": fmt3(p),
+            "Difference (best - model)": fmt3(diff), "95% CI low": fmt3(lo),
+            "95% CI high": fmt3(hi), "p-value": fmt3(p),
+        })
+    for bname in ["Persistence (zero change)", f"Constant-direction ({const_dir})"]:
+        diff, lo, hi, p = paired_block_bootstrap_diff(hits_store[best_name], hits_store[bname])
+        comp_rows.append({
+            "Variant": tag, "Best model": best_name.split(" [")[0],
+            "Compared model": bname,
+            "Difference (best - model)": fmt3(diff), "95% CI low": fmt3(lo),
+            "95% CI high": fmt3(hi), "p-value": fmt3(p),
         })
 
 comp = pd.DataFrame(comp_rows)
 comp.to_csv("model_comparison.csv", index=False)
 print("\n" + "=" * 90)
-print("PAIRED COMPARISON vs. best model (within each variant)")
+print("PAIRED COMPARISON (within each regime label, plus baselines)")
 print("=" * 90)
 print(comp.to_string(index=False))
 
 # ----------------------------------------------------
-# 8. Feature importances (normalized to sum to 1 for comparability)
+# 9. Feature importances (normalized to sum to 1)
 # ----------------------------------------------------
 imp_df = pd.DataFrame({"feature": X.columns})
 for family in TREE_BUILDERS:
@@ -343,7 +395,7 @@ print(imp_df.head(15).drop(columns="mean_importance").to_string(index=False,
 imp_df.to_csv("feature_importances.csv", index=False)
 
 # ----------------------------------------------------
-# 9. Save predictions and plot
+# 10. Save predictions and plot
 # ----------------------------------------------------
 out = pd.DataFrame({"y_true": y_test_level, "price_now": price_now_test})
 for name, p in results.items():
@@ -362,5 +414,8 @@ for ax, tag in zip(axes, VARIANTS):
     ax.set_xlabel("Test sample index")
     ax.legend()
 plt.tight_layout()
-plt.savefig("test_plot.png", dpi=120)
+plt.savefig("test_plot.png", dpi=300)
 print("Saved test_plot.png")
+
+print("\nAll results created and saved. Terminating program.")
+sys.exit(0)

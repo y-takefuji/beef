@@ -1,27 +1,4 @@
-"""
-SARIMAX for 20-day-ahead beef price
-- Target: 20-day price change (y - current price), converted back to price level
-- Two variants per configuration: [scaled] (exog standardized) and [raw] (exog unscaled)
-- Exogenous features: top-K by absolute correlation with target (train only)
-- Leakage control: last HORIZON training rows dropped (their targets fall inside the test period);
-  test features forward-filled from a single bridge value taken from the training data
-- Time-series validation (forward chaining with gap, no shuffling)
-- Compares against a persistence baseline
-- Summary table (one per variant, same format as the other methods):
-  Method | Directional accuracy | 95% CI (block bootstrap) | Directional acc (non-overlap) |
-  95% CI (non-overlap, exact) | n non-overlap | MAE
-- Paired block-bootstrap comparison of each model against the best model within each variant
-- All numbers use 3 significant digits
-- Outputs:
-    summary_table_scaled.csv / summary_table_raw.csv : per-variant tables
-    summary_table_all.csv                            : combined table with Variant column
-    model_comparison.csv                             : paired comparisons (within each variant)
-    cv_summary.csv                                   : time-series CV diagnostics
-    test_summary.csv                                 : full test diagnostics (R2, RMSE, bias, AIC/BIC)
-    sarimax_parameters_<variant>.csv
-    test_predictions.csv, test_plot.png
-"""
-
+import sys
 import warnings
 import numpy as np
 import pandas as pd
@@ -58,7 +35,6 @@ SARIMAX_CONFIGS = {
 }
 
 VARIANTS = {"scaled": True, "raw": False}   # tag -> standardize exog?
-
 DROP_FEATURES = ["Year"]
 
 SUMMARY_COLS = [
@@ -75,7 +51,7 @@ SUMMARY_COLS = [
 # 1. Helpers (3 significant digits)
 # ----------------------------------------------------
 def fmt3(v):
-    """3 significant digits, trailing zeros kept (e.g. 0.680, 40.5, 647000)."""
+    """3 significant digits, trailing zeros kept."""
     if v is None or (isinstance(v, float) and np.isnan(v)):
         return "nan"
     v = float(v)
@@ -118,6 +94,8 @@ def paired_block_bootstrap_diff(hits_a, hits_b, block_len=HORIZON, n_boot=N_BOOT
     """Block bootstrap of the difference in directional accuracy (A - B)."""
     d = np.asarray(hits_a, float) - np.asarray(hits_b, float)
     n = len(d)
+    if np.all(d == 0):
+        return 0.0, 0.0, 0.0, 1.0
     rng = np.random.default_rng(seed)
     n_blocks = int(np.ceil(n / block_len))
     starts_max = n - block_len
@@ -177,6 +155,18 @@ y_test_change = y_test_level - price_now_test
 print(f"Train y range: {y_level.min():.3g} - {y_level.max():.3g}")
 print(f"Test  y range: {y_test_level.min():.3g} - {y_test_level.max():.3g}")
 
+# Baselines on the test period
+up_share = float(np.mean(y_test_change > 0))
+const_dir = "up" if up_share >= 0.5 else "down"
+const_sign = 1 if const_dir == "up" else -1
+const_hits = (np.sign(y_test_change) == const_sign).astype(int)
+const_pred_change = np.full_like(y_test_change, np.abs(y_test_change).mean() * const_sign)
+const_pred_level = price_now_test + const_pred_change
+pers_pred_level = price_now_test.copy()
+pers_hits = np.zeros(len(y_test_change), dtype=int)   # zero change has no direction
+print(f"Test days with price rise: {fmt3(up_share)} | constant-direction ({const_dir}) accuracy: "
+      f"{fmt3(const_hits.mean())}")
+
 # ----------------------------------------------------
 # 4. SARIMAX wrapper (imputer + optional scaler + top-K selection + SARIMAX)
 # ----------------------------------------------------
@@ -230,7 +220,7 @@ for variant, standardize in VARIANTS.items():
         models[f"{cfg} [{variant}]"] = SarimaxModel(order, seas, standardize=standardize)
 
 # ----------------------------------------------------
-# 5. Time-series cross-validation (forward chaining with gap) - diagnostics
+# 5. Time-series cross-validation (forward chaining with gap)
 # ----------------------------------------------------
 tscv = TimeSeriesSplit(n_splits=N_SPLITS, gap=GAP)
 
@@ -269,16 +259,63 @@ pd.DataFrame(cv_rows).to_csv("cv_summary.csv", index=False)
 # 6. Final fit and independent test evaluation
 # ----------------------------------------------------
 print("===== Independent Test Evaluation (test_rev.csv) =====")
-baseline_r2 = r2_score(y_test_level, price_now_test)
-baseline_mae = mean_absolute_error(y_test_level, price_now_test)
-print(f"Persistence baseline: R2={baseline_r2:.3g}, MAE={baseline_mae:.3g}")
 
-results = {}
-results_ci = {}
-hits_store = {}
-test_rows = []
-summary_rows = []
+results, results_ci, hits_store = {}, {}, {}
+test_rows, summary_rows, offset_rows = [], [], []
 
+def record(name, pred_level, hits, pred_change, variant, model=None):
+    r2_l = r2_score(y_test_level, pred_level)
+    r2_c = r2_score(y_test_change, pred_change)
+    rmse = np.sqrt(mean_squared_error(y_test_level, pred_level))
+    mae = mean_absolute_error(y_test_level, pred_level)
+    bias = np.mean(y_test_level - pred_level)
+    dir_acc = hits.mean()
+    ci_lo, ci_hi = block_bootstrap_ci(hits)
+    hits_no = hits[::HORIZON]
+    k_no, n_no = int(hits_no.sum()), len(hits_no)
+    dir_no = k_no / n_no
+    ci_no = binomtest(k_no, n_no).proportion_ci(confidence_level=0.95, method="exact")
+    per_off = [hits[o::HORIZON].mean() for o in range(HORIZON)]
+    offset_rows.append({"model": name,
+                        **{f"offset_{o}": fmt3(per_off[o]) for o in range(HORIZON)},
+                        "offset_mean": fmt3(np.mean(per_off)),
+                        "offset_min": fmt3(np.min(per_off)),
+                        "offset_max": fmt3(np.max(per_off))})
+    w_lo, w_hi = wilson_ci(int(hits.sum()), len(hits))
+    test_rows.append({
+        "model": name, "variant": variant, "R2 level": r2_l, "R2 change": r2_c,
+        "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
+        "Wilson lo (diagnostic)": w_lo, "Wilson hi (diagnostic)": w_hi,
+        "AIC": model.res.aic if model is not None else np.nan,
+        "BIC": model.res.bic if model is not None else np.nan,
+        "n non-overlap": n_no,
+    })
+    summary_rows.append({
+        "Method": name.split(" [")[0],
+        "Variant": variant,
+        "Directional accuracy": fmt3(dir_acc),
+        "95% CI (block bootstrap)": f"[{fmt3(ci_lo)}, {fmt3(ci_hi)}]",
+        "Directional acc (non-overlap)": fmt3(dir_no),
+        "95% CI (non-overlap, exact)": f"[{fmt3(ci_no.low)}, {fmt3(ci_no.high)}]",
+        "n non-overlap": n_no,
+        "MAE": fmt3(mae),
+    })
+    return dict(r2_l=r2_l, r2_c=r2_c, rmse=rmse, mae=mae, bias=bias, dir_acc=dir_acc,
+                ci=(ci_lo, ci_hi), dir_no=dir_no, ci_no=ci_no, n_no=n_no)
+
+# Baselines (shared across variants; recorded once with variant "baseline")
+pers_stats = record("Persistence (zero change)", pers_pred_level, pers_hits,
+                    np.zeros_like(y_test_change), "baseline")
+const_stats = record(f"Constant-direction ({const_dir})", const_pred_level, const_hits,
+                     const_pred_change, "baseline")
+results["Persistence (zero change)"] = pers_pred_level
+results[f"Constant-direction ({const_dir})"] = const_pred_level
+hits_store["Persistence (zero change)"] = pers_hits
+hits_store[f"Constant-direction ({const_dir})"] = const_hits
+print(f"Persistence baseline: R2={pers_stats['r2_l']:.3g}, MAE={pers_stats['mae']:.3g}, "
+      f"Bias={pers_stats['bias']:.3g}")
+
+# SARIMAX models
 for name, model in models.items():
     model.fit(X, y_change)
     pred_change, ci_change = model.predict(X_test, return_ci=True)
@@ -289,50 +326,41 @@ for name, model in models.items():
     hits = (np.sign(pred_change) == np.sign(y_test_change)).astype(int)
     hits_store[name] = hits
 
-    r2_l = r2_score(y_test_level, pred_level)
-    r2_c = r2_score(y_test_change, pred_change)
-    rmse = np.sqrt(mean_squared_error(y_test_level, pred_level))
-    mae = mean_absolute_error(y_test_level, pred_level)
-    bias = np.mean(y_test_level - pred_level)
-
-    dir_acc = hits.mean()
-    ci_lo, ci_hi = block_bootstrap_ci(hits)
-
-    hits_no = hits[::HORIZON]
-    k_no, n_no = int(hits_no.sum()), len(hits_no)
-    dir_no = k_no / n_no
-    ci_no = binomtest(k_no, n_no).proportion_ci(confidence_level=0.95, method="exact")
-
-    w_lo, w_hi = wilson_ci(int(hits.sum()), len(hits))
-
-    test_rows.append({
-        "model": name, "R2 level": r2_l, "R2 change": r2_c,
-        "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
-        "Wilson lo (diagnostic)": w_lo, "Wilson hi (diagnostic)": w_hi,
-        "AIC": model.res.aic, "BIC": model.res.bic,
-    })
-    summary_rows.append({
-        "Method": name.split(" [")[0],
-        "Variant": name.split("[")[1].rstrip("]"),
-        "Directional accuracy": fmt3(dir_acc),
-        "95% CI (block bootstrap)": f"[{fmt3(ci_lo)}, {fmt3(ci_hi)}]",
-        "Directional acc (non-overlap)": fmt3(dir_no),
-        "95% CI (non-overlap, exact)": f"[{fmt3(ci_no.low)}, {fmt3(ci_no.high)}]",
-        "n non-overlap": n_no,
-        "MAE": fmt3(mae),
-    })
+    variant = name.split("[")[1].rstrip("]")
+    st = record(name, pred_level, hits, pred_change, variant, model=model)
 
     print(f"\n{name}")
     print(f"  Order / seasonal:    {model.order} / {model.seasonal_order}")
     print(f"  Exog standardized:   {model.standardize}")
     print(f"  AIC / BIC (train):   {model.res.aic:.3g} / {model.res.bic:.3g}")
-    print(f"  R2 (level):          {r2_l:.3g}")
-    print(f"  R2 (20d change):     {r2_c:.3g}")
-    print(f"  RMSE / MAE (level):  {rmse:.3g} / {mae:.3g}")
-    print(f"  Bias (mean resid):   {bias:.3g}")
-    print(f"  Directional acc.:    {dir_acc:.3g}  95% CI [{ci_lo:.3g}, {ci_hi:.3g}]")
+    print(f"  R2 (level):          {st['r2_l']:.3g}")
+    print(f"  R2 (20d change):     {st['r2_c']:.3g}")
+    print(f"  RMSE / MAE (level):  {st['rmse']:.3g} / {st['mae']:.3g}")
+    print(f"  Bias (mean resid):   {st['bias']:.3g}")
+    print(f"  Directional acc.:    {st['dir_acc']:.3g}  95% CI [{st['ci'][0]:.3g}, {st['ci'][1]:.3g}]")
+    print(f"  Non-overlap (offset 0): {st['dir_no']:.3g}  95% CI [{st['ci_no'].low:.3g}, "
+          f"{st['ci_no'].high:.3g}]  n={st['n_no']}")
 
 pd.DataFrame(test_rows).to_csv("test_summary.csv", index=False)
+pd.DataFrame(offset_rows).to_csv("nonoverlap_offsets.csv", index=False)
+
+# ----------------------------------------------------
+# 6b. Duplicate-prediction check
+# ----------------------------------------------------
+print("\n===== Duplicate hit-vector check =====")
+names_all = list(hits_store)
+dup_found = False
+for i in range(len(names_all)):
+    for j in range(i + 1, len(names_all)):
+        a, b = names_all[i], names_all[j]
+        if np.array_equal(hits_store[a], hits_store[b]):
+            dup_found = True
+            print(f"IDENTICAL hits: {a} == {b}")
+        elif np.array_equal(results[a], results[b]):
+            dup_found = True
+            print(f"IDENTICAL predictions: {a} == {b}")
+if not dup_found:
+    print("No identical hit vectors or predictions across models.")
 
 # ----------------------------------------------------
 # 7. Summary tables: one per variant, same format as the other methods
@@ -349,7 +377,9 @@ for tag in VARIANTS:
     tab.to_csv(f"summary_table_{tag}.csv", index=False)
 
 # ----------------------------------------------------
-# 8. Paired block-bootstrap comparison vs. best model WITHIN each variant
+# 8. Paired block-bootstrap comparisons
+#    (a) within each variant vs. best model
+#    (b) best model vs. persistence and constant-direction baselines
 # ----------------------------------------------------
 comp_rows = []
 for tag in VARIANTS:
@@ -360,19 +390,24 @@ for tag in VARIANTS:
             continue
         diff, lo, hi, p = paired_block_bootstrap_diff(hits_store[best_name], hits_store[name])
         comp_rows.append({
-            "Variant": tag,
-            "Best model": best_name.split(" [")[0],
+            "Variant": tag, "Best model": best_name.split(" [")[0],
             "Compared model": name.split(" [")[0],
-            "Difference (best - model)": fmt3(diff),
-            "95% CI low": fmt3(lo),
-            "95% CI high": fmt3(hi),
-            "p-value": fmt3(p),
+            "Difference (best - model)": fmt3(diff), "95% CI low": fmt3(lo),
+            "95% CI high": fmt3(hi), "p-value": fmt3(p),
+        })
+    for bname in ["Persistence (zero change)", f"Constant-direction ({const_dir})"]:
+        diff, lo, hi, p = paired_block_bootstrap_diff(hits_store[best_name], hits_store[bname])
+        comp_rows.append({
+            "Variant": tag, "Best model": best_name.split(" [")[0],
+            "Compared model": bname,
+            "Difference (best - model)": fmt3(diff), "95% CI low": fmt3(lo),
+            "95% CI high": fmt3(hi), "p-value": fmt3(p),
         })
 
 comp = pd.DataFrame(comp_rows)
 comp.to_csv("model_comparison.csv", index=False)
 print("\n" + "=" * 90)
-print("PAIRED COMPARISON vs. best model (within each variant)")
+print("PAIRED COMPARISON (within each variant, plus baselines)")
 print("=" * 90)
 print(comp.to_string(index=False))
 
@@ -413,5 +448,8 @@ for ax, tag in zip(axes, VARIANTS):
     ax.set_xlabel("Test sample index")
     ax.legend()
 plt.tight_layout()
-plt.savefig("test_plot.png", dpi=120)
+plt.savefig("test_plot.png", dpi=300)
 print("Saved test_plot.png")
+
+print("\nAll results created and saved. Terminating program.")
+sys.exit(0)

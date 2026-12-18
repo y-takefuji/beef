@@ -1,30 +1,3 @@
-"""
-Theta method for 20-day-ahead beef price
-- Time-series validation (forward chaining with gap, no shuffling)
-- Univariate: uses only the price history (PRICE_COL), rolling expanding-window refit
-- Two variants per configuration: [scaled] (price history standardized with training
-  mean/SD before fitting) and [raw] (original price units)
-- Target: 20-day price change (forecast - current price), converted to price level
-- Compares against a persistence baseline and a constant-direction rule
-- Directional accuracy:
-    * block bootstrap 95% CI (all test days, block length = HORIZON)
-    * non-overlapping accuracy: evaluated on each of the HORIZON offsets separately;
-      the reported non-overlap value is the offset-0 sub-sample (independent windows),
-      and the per-offset table shows the spread across offsets
-    * exact binomial 95% CI on the offset-0 sub-sample
-- Duplicate-prediction check: warns if two models produce identical hit vectors
-- Paired block-bootstrap comparison of each model against the best model within each variant
-- All numbers use 3 significant digits
-- Outputs:
-    summary_table.csv, summary_table_scaled.csv, summary_table_raw.csv
-    nonoverlap_offsets.csv  : hits per starting offset for every model (verification)
-    model_comparison.csv    : paired comparisons (within each variant)
-    cv_summary.csv          : time-series CV diagnostics
-    test_summary.csv        : full test diagnostics
-    test_predictions.csv, test_plot.png
-- The program terminates after all results are created and saved.
-"""
-
 import sys
 import warnings
 import numpy as np
@@ -59,23 +32,18 @@ THETA_CONFIGS = {
     "Theta(multiplicative)": dict(theta=2.0, method="multiplicative", deseasonalize=False),
 }
 
-VARIANTS = {"scaled": True, "raw": False}   # tag -> standardize price history?
+VARIANTS = {"scaled": True, "raw": False}
 
 SUMMARY_COLS = [
-    "Method",
-    "Variant",
-    "Directional accuracy",
-    "95% CI (block bootstrap)",
-    "Directional accuracy (non-overlap)",
-    "95% CI (non-overlap, exact)",
-    "MAE",
+    "Method", "Variant", "Directional accuracy", "95% CI (block bootstrap)",
+    "Directional accuracy (non-overlap)", "95% CI (non-overlap, exact)", "MAE",
 ]
 
 # ----------------------------------------------------
 # 1. Helpers (3 significant digits)
 # ----------------------------------------------------
 def fmt3(v):
-    """3 significant digits, trailing zeros kept (e.g. 0.680, 40.5, 647000)."""
+    """3 significant digits, trailing zeros kept."""
     if v is None or (isinstance(v, float) and np.isnan(v)):
         return "nan"
     v = float(v)
@@ -115,9 +83,12 @@ def block_bootstrap_ci(hits, block_len=HORIZON, n_boot=N_BOOT, seed=RNG_SEED, al
 
 
 def paired_block_bootstrap_diff(hits_a, hits_b, block_len=HORIZON, n_boot=N_BOOT, seed=RNG_SEED):
-    """Block bootstrap of the difference in directional accuracy (A - B)."""
+    """Block bootstrap of the difference in directional accuracy (A - B).
+    p-value is the two-sided bootstrap sign probability (1.0 if difference is exactly 0)."""
     d = np.asarray(hits_a, float) - np.asarray(hits_b, float)
     n = len(d)
+    if np.all(d == 0):
+        return 0.0, 0.0, 0.0, 1.0
     rng = np.random.default_rng(seed)
     n_blocks = int(np.ceil(n / block_len))
     starts_max = n - block_len
@@ -174,12 +145,14 @@ print(f"Test  y range: {y_test_level.min():.3g} - {y_test_level.max():.3g}")
 if y_test_level.max() > y_level.max():
     print("NOTE: test prices exceed the training range (change target helps with this).")
 
-# Constant-direction reference: always predict the more frequent test-period direction
+# Constant-direction reference
 up_share = float(np.mean(y_test_change > 0))
 const_up_acc = max(up_share, 1 - up_share)
-print(f"Test days with price rise: {up_share:.3g} | constant-direction rule accuracy: {const_up_acc:.3g}")
+const_dir = "up" if up_share >= 0.5 else "down"
+const_hits = (np.sign(y_test_change) == (1 if const_dir == "up" else -1)).astype(int)
+print(f"Test days with price rise: {up_share:.3g} | constant-direction rule ({const_dir}) accuracy: {const_up_acc:.3g}")
 
-# Scaling constants fitted on training prices only (used by the [scaled] variant)
+# Scaling constants fitted on training prices only
 PRICE_MEAN = float(price_train.mean())
 PRICE_SD = float(price_train.std()) if price_train.std() > 0 else 1.0
 
@@ -219,7 +192,7 @@ def rolling_theta_predict(full_price, idx_pred, cfg, standardize, horizon=HORIZO
     return preds
 
 # ----------------------------------------------------
-# 5. Time-series cross-validation (forward chaining with gap) - diagnostics
+# 5. Time-series cross-validation (forward chaining with gap)
 # ----------------------------------------------------
 tscv = TimeSeriesSplit(n_splits=N_SPLITS, gap=GAP)
 idx_all = np.arange(len(price_train))
@@ -252,22 +225,57 @@ for variant, standardize in VARIANTS.items():
 pd.DataFrame(cv_rows).to_csv("cv_summary.csv", index=False)
 
 # ----------------------------------------------------
-# 6. Independent test evaluation (rolling forecast over train + test history)
+# 6. Independent test evaluation
 # ----------------------------------------------------
 print("===== Independent Test Evaluation (test_rev.csv) =====")
-baseline_r2 = r2_score(y_test_level, price_now_test)
-baseline_mae = mean_absolute_error(y_test_level, price_now_test)
-print(f"Persistence baseline: R2={baseline_r2:.3g}, MAE={baseline_mae:.3g}")
-
 full_price = np.concatenate([price_train, price_test])
 test_idx = np.arange(len(price_train), len(full_price))
 
-results = {}
-hits_store = {}
+# Persistence baseline (zero price change)
+pers_pred_level = price_now_test.copy()
+pers_hits = (np.sign(np.zeros_like(y_test_change)) == np.sign(y_test_change)).astype(int)
+# A zero-change forecast has no direction; its directional hits are set to 0 (no call made).
+pers_r2 = r2_score(y_test_level, pers_pred_level)
+pers_mae = mean_absolute_error(y_test_level, pers_pred_level)
+pers_bias = np.mean(y_test_level - pers_pred_level)
+pers_rmse = np.sqrt(mean_squared_error(y_test_level, pers_pred_level))
+print(f"Persistence baseline: R2={pers_r2:.3g}, MAE={pers_mae:.3g}, RMSE={pers_rmse:.3g}, Bias={pers_bias:.3g}")
+
+results = {"Persistence (zero change)": pers_pred_level}
+hits_store = {"Persistence (zero change)": pers_hits,
+              f"Constant-direction ({const_dir})": const_hits}
+results[f"Constant-direction ({const_dir})"] = price_now_test + (
+    np.abs(y_test_change).mean() if const_dir == "up" else -np.abs(y_test_change).mean())
+
 test_rows = []
 summary_rows = []
 offset_rows = []
 
+# Baseline rows
+for bname, bhits, bpred in [
+    ("Persistence (zero change)", pers_hits, pers_pred_level),
+    (f"Constant-direction ({const_dir})", const_hits, results[f"Constant-direction ({const_dir})"]),
+]:
+    r2_l = r2_score(y_test_level, bpred)
+    mae = mean_absolute_error(y_test_level, bpred)
+    rmse = np.sqrt(mean_squared_error(y_test_level, bpred))
+    bias = np.mean(y_test_level - bpred)
+    dir_acc = bhits.mean()
+    ci_lo, ci_hi = block_bootstrap_ci(bhits)
+    dir_no, no_lo, no_hi, n_no = nonoverlap_exact(bhits, offset=0)
+    per_off = [nonoverlap_exact(bhits, offset=o)[0] for o in range(HORIZON)]
+    offset_rows.append({"model": bname,
+                        **{f"offset_{o}": fmt3(per_off[o]) for o in range(HORIZON)},
+                        "offset_mean": fmt3(np.mean(per_off)),
+                        "offset_min": fmt3(np.min(per_off)),
+                        "offset_max": fmt3(np.max(per_off))})
+    w_lo, w_hi = wilson_ci(int(bhits.sum()), len(bhits))
+    test_rows.append({"model": bname, "variant": "baseline", "R2 level": r2_l, "R2 change": np.nan,
+                      "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
+                      "Wilson lo (diagnostic)": w_lo, "Wilson hi (diagnostic)": w_hi,
+                      "n non-overlap (offset 0)": n_no})
+
+# Theta models
 for variant, standardize in VARIANTS.items():
     for cfg_name, cfg in THETA_CONFIGS.items():
         name = f"{cfg_name} [{variant}]"
@@ -286,30 +294,21 @@ for variant, standardize in VARIANTS.items():
 
         dir_acc = hits.mean()
         ci_lo, ci_hi = block_bootstrap_ci(hits)
-
         dir_no, no_lo, no_hi, n_no = nonoverlap_exact(hits, offset=0)
-
-        # Per-offset accuracy: verifies that non-overlap values differ across models
         per_off = [nonoverlap_exact(hits, offset=o)[0] for o in range(HORIZON)]
-        offset_rows.append({
-            "model": name,
-            **{f"offset_{o}": fmt3(per_off[o]) for o in range(HORIZON)},
-            "offset_mean": fmt3(np.mean(per_off)),
-            "offset_min": fmt3(np.min(per_off)),
-            "offset_max": fmt3(np.max(per_off)),
-        })
-
+        offset_rows.append({"model": name,
+                            **{f"offset_{o}": fmt3(per_off[o]) for o in range(HORIZON)},
+                            "offset_mean": fmt3(np.mean(per_off)),
+                            "offset_min": fmt3(np.min(per_off)),
+                            "offset_max": fmt3(np.max(per_off))})
         w_lo, w_hi = wilson_ci(int(hits.sum()), len(hits))
 
-        test_rows.append({
-            "model": name, "variant": variant, "R2 level": r2_l, "R2 change": r2_c,
-            "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
-            "Wilson lo (diagnostic)": w_lo, "Wilson hi (diagnostic)": w_hi,
-            "n non-overlap (offset 0)": n_no,
-        })
+        test_rows.append({"model": name, "variant": variant, "R2 level": r2_l, "R2 change": r2_c,
+                          "RMSE": rmse, "MAE": mae, "Bias": bias, "Directional acc": dir_acc,
+                          "Wilson lo (diagnostic)": w_lo, "Wilson hi (diagnostic)": w_hi,
+                          "n non-overlap (offset 0)": n_no})
         summary_rows.append({
-            "Method": cfg_name,
-            "Variant": variant,
+            "Method": cfg_name, "Variant": variant,
             "Directional accuracy": fmt3(dir_acc),
             "95% CI (block bootstrap)": f"[{fmt3(ci_lo)}, {fmt3(ci_hi)}]",
             "Directional accuracy (non-overlap)": fmt3(dir_no),
@@ -332,8 +331,11 @@ for variant, standardize in VARIANTS.items():
 pd.DataFrame(test_rows).to_csv("test_summary.csv", index=False)
 pd.DataFrame(offset_rows).to_csv("nonoverlap_offsets.csv", index=False)
 
+# Baseline summary file (persistence and constant-direction rule)
+pd.DataFrame([r for r in test_rows if r["variant"] == "baseline"]).to_csv("baseline_summary.csv", index=False)
+
 # ----------------------------------------------------
-# 6b. Duplicate-prediction check (identical hit vectors across models)
+# 6b. Duplicate-prediction check
 # ----------------------------------------------------
 print("\n===== Duplicate hit-vector check =====")
 names_all = list(hits_store)
@@ -351,7 +353,7 @@ if not dup_found:
     print("No identical hit vectors or predictions across models.")
 
 # ----------------------------------------------------
-# 7. Summary tables: Method | Variant | ... (printed and saved)
+# 7. Summary tables
 # ----------------------------------------------------
 summary_all = pd.DataFrame(summary_rows)[SUMMARY_COLS]
 summary_all.to_csv("summary_table.csv", index=False)
@@ -362,11 +364,12 @@ print("=" * 130)
 print(summary_all.to_string(index=False))
 
 for tag in VARIANTS:
-    tab = summary_all[summary_all["Variant"] == tag]
-    tab.to_csv(f"summary_table_{tag}.csv", index=False)
+    summary_all[summary_all["Variant"] == tag].to_csv(f"summary_table_{tag}.csv", index=False)
 
 # ----------------------------------------------------
-# 8. Paired block-bootstrap comparison vs. best model WITHIN each variant
+# 8. Paired block-bootstrap comparisons
+#    (a) within each variant vs. best Theta model
+#    (b) each Theta model vs. the persistence and constant-direction baselines
 # ----------------------------------------------------
 comp_rows = []
 for tag in VARIANTS:
@@ -377,19 +380,24 @@ for tag in VARIANTS:
             continue
         diff, lo, hi, p = paired_block_bootstrap_diff(hits_store[best_name], hits_store[name])
         comp_rows.append({
-            "Variant": tag,
-            "Best model": best_name.split(" [")[0],
+            "Variant": tag, "Best model": best_name.split(" [")[0],
             "Compared model": name.split(" [")[0],
-            "Difference (best - model)": fmt3(diff),
-            "95% CI low": fmt3(lo),
-            "95% CI high": fmt3(hi),
-            "p-value": fmt3(p),
+            "Difference (best - model)": fmt3(diff), "95% CI low": fmt3(lo),
+            "95% CI high": fmt3(hi), "p-value": fmt3(p),
+        })
+    for bname in ["Persistence (zero change)", f"Constant-direction ({const_dir})"]:
+        diff, lo, hi, p = paired_block_bootstrap_diff(hits_store[best_name], hits_store[bname])
+        comp_rows.append({
+            "Variant": tag, "Best model": best_name.split(" [")[0],
+            "Compared model": bname,
+            "Difference (best - model)": fmt3(diff), "95% CI low": fmt3(lo),
+            "95% CI high": fmt3(hi), "p-value": fmt3(p),
         })
 
 comp = pd.DataFrame(comp_rows)
 comp.to_csv("model_comparison.csv", index=False)
 print("\n" + "=" * 90)
-print("PAIRED COMPARISON vs. best model (within each variant)")
+print("PAIRED COMPARISON (within each variant, plus baselines)")
 print("=" * 90)
 print(comp.to_string(index=False))
 
@@ -446,7 +454,7 @@ for ax, tag in zip(axes, VARIANTS):
     ax.set_xlabel("Test sample index")
     ax.legend()
 plt.tight_layout()
-plt.savefig("test_plot.png", dpi=120)
+plt.savefig("test_plot.png", dpi=300)
 print("Saved test_plot.png")
 
 print("\nAll results created and saved. Terminating program.")
